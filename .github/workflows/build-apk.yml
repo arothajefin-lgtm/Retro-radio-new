@@ -48,7 +48,7 @@ jobs:
           fi
 
           # Auto-set version based on GitHub run number
-          VER_CODE=$((github.run_number + 1))
+          VER_CODE=$(($GITHUB_RUN_NUMBER + 1))
           VER_NAME="1.${{ github.run_number }}"
           echo "VER_CODE=$VER_CODE" >> "$GITHUB_ENV"
           echo "VER_NAME=$VER_NAME" >> "$GITHUB_ENV"
