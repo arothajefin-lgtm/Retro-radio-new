@@ -1,14 +1,15 @@
-name: Build Signed Release APK & AAB
+name: Auto Build & Publish Release APK
 
 on:
   push:
     branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  build:
+  build-and-release:
     runs-on: ubuntu-latest
 
     steps:
@@ -21,7 +22,7 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Prepare Android SDK licenses and keystores
+      - name: Auto Increment Version & Prepare SDK
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
         run: |
@@ -46,6 +47,20 @@ jobs:
             echo "$SIGNING_KEY" | base64 -d > my-upload-key.jks
           fi
 
+          # Auto-set version based on GitHub run number
+          VER_CODE=$((github.run_number + 1))
+          VER_NAME="1.${{ github.run_number }}"
+          echo "VER_CODE=$VER_CODE" >> "$GITHUB_ENV"
+          echo "VER_NAME=$VER_NAME" >> "$GITHUB_ENV"
+
+          if [ -f app/build.gradle.kts ]; then
+            sed -i "s/versionCode = [0-9]*/versionCode = $VER_CODE/g" app/build.gradle.kts
+            sed -i "s/versionName = \"[^\"]*\"/versionName = \"$VER_NAME\"/g" app/build.gradle.kts
+          elif [ -f app/build.gradle ]; then
+            sed -i "s/versionCode [0-9]*/versionCode $VER_CODE/g" app/build.gradle
+            sed -i "s/versionName \"[^\"]*\"/versionName \"$VER_NAME\"/g" app/build.gradle
+          fi
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
@@ -57,24 +72,16 @@ jobs:
             -Pandroid.injected.signing.key.alias="${{ secrets.ALIAS }}" \
             -Pandroid.injected.signing.key.password="${{ secrets.KEY_PASSWORD }}"
 
-      - name: Upload Signed Release APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: retro-radio-release-apk
-          path: app/build/outputs/apk/release/*.apk
-          if-no-files-found: error
-
-      - name: Build Signed Release AAB
+      - name: Rename APK
         run: |
-          ./gradlew :app:bundleRelease --no-daemon \
-            -Pandroid.injected.signing.store.file="${{ github.workspace }}/my-upload-key.jks" \
-            -Pandroid.injected.signing.store.password="${{ secrets.KEY_STORE_PASSWORD }}" \
-            -Pandroid.injected.signing.key.alias="${{ secrets.ALIAS }}" \
-            -Pandroid.injected.signing.key.password="${{ secrets.KEY_PASSWORD }}"
+          cp app/build/outputs/apk/release/*.apk "Retro-Radio-v${{ env.VER_NAME }}.apk"
 
-      - name: Upload Signed Release AAB
-        uses: actions/upload-artifact@v4
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
         with:
-          name: retro-radio-playstore-aab
-          path: app/build/outputs/bundle/release/*.aab
-          if-no-files-found: error
+          tag_name: "v${{ env.VER_NAME }}"
+          name: "Retro Radio v${{ env.VER_NAME }}"
+          body: "Automated release of **Retro Radio v${{ env.VER_NAME }}**. Download the APK below to install or update."
+          files: "Retro-Radio-v${{ env.VER_NAME }}.apk"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
