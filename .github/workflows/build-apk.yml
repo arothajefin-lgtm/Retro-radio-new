@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Signed Release AAB & Debug APK
 
 on:
   push:
@@ -62,4 +62,23 @@ jobs:
         with:
           name: retro-radio-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Build Release AAB
+        run: ./gradlew :app:bundleRelease --no-daemon
+
+      - name: Sign Release AAB
+        uses: r0adkll/sign-android-release@v1
+        with:
+          releaseDirectory: app/build/outputs/bundle/release
+          signingKeyBase64: ${{ secrets.SIGNING_KEY }}
+          alias: ${{ secrets.ALIAS }}
+          keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
+          keyPassword: ${{ secrets.KEY_PASSWORD }}
+
+      - name: Upload Signed Release AAB
+        uses: actions/upload-artifact@v4
+        with:
+          name: retro-radio-playstore-aab
+          path: app/build/outputs/bundle/release/*.aab
           if-no-files-found: error
