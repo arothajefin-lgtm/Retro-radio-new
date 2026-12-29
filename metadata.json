@@ -1,0 +1,6 @@
+{
+  "name": "Retro Radio",
+  "description": "A vintage tabletop FM and world radio player featuring All India Radio Malayalam streams, 14 language bands, animated analog VU and FM frequency meters, and authentic radio tuning audio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
