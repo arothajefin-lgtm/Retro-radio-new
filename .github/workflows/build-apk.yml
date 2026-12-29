@@ -21,7 +21,9 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Prepare Android SDK licenses and keystore
+      - name: Prepare Android SDK licenses and keystores
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
         run: |
           chmod +x gradlew
           SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
@@ -51,6 +53,10 @@ jobs:
             fi
           fi
 
+          if [ -n "$SIGNING_KEY" ]; then
+            echo "$SIGNING_KEY" | base64 -d > my-upload-key.jks
+          fi
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
@@ -65,16 +71,14 @@ jobs:
           if-no-files-found: error
 
       - name: Build Release AAB
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew :app:bundleRelease --no-daemon
-
-      - name: Sign Release AAB
-        uses: r0adkll/sign-android-release@v1
-        with:
-          releaseDirectory: app/build/outputs/bundle/release
-          signingKeyBase64: ${{ secrets.SIGNING_KEY }}
-          alias: ${{ secrets.ALIAS }}
-          keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
-          keyPassword: ${{ secrets.KEY_PASSWORD }}
 
       - name: Upload Signed Release AAB
         uses: actions/upload-artifact@v4
