@@ -47,14 +47,23 @@ class PreferencesRepository(private val context: Context) {
         prefs[Keys.LAST_LANGUAGE] ?: "malayalam"
     }
 
-    suspend fun addFavorite(station: RadioStation) {
+    suspend fun toggleFavorite(station: RadioStation): Boolean {
+        var added = false
         context.dataStore.edit { prefs ->
             val current = prefs[Keys.FAVORITES_JSON]
                 ?.let { runCatching { stationListAdapter.fromJson(it) }.getOrNull() }
                 .orEmpty()
-            val updated = current.filterNot { it.urlResolved == station.urlResolved } + station
+            val exists = current.any { it.urlResolved == station.urlResolved }
+            val updated = if (exists) {
+                added = false
+                current.filterNot { it.urlResolved == station.urlResolved }
+            } else {
+                added = true
+                current + station
+            }
             prefs[Keys.FAVORITES_JSON] = stationListAdapter.toJson(updated)
         }
+        return added
     }
 
     suspend fun setVolume(volume: Float) {

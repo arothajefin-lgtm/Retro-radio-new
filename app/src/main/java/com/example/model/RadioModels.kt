@@ -23,34 +23,38 @@ data class RadioStation(
 
 data class RadioLanguage(
     val code: String,
-    val label: String,
+    val scriptLabel: String,
+    val englishLabel: String,
     val shortCode: String? = null
-)
+) {
+    val combinedLabel: String
+        get() = if (scriptLabel == englishLabel) englishLabel else "$scriptLabel — $englishLabel"
+}
 
 object RadioCatalog {
     val languages: List<RadioLanguage> = listOf(
-        RadioLanguage("malayalam", "മലയാളം — MALAYALAM", "MAL"),
-        RadioLanguage("tamil", "தமிழ் — TAMIL", "TAM"),
-        RadioLanguage("hindi", "हिन्दी — HINDI", "HIN"),
-        RadioLanguage("telugu", "తెలుగు — TELUGU", "TEL"),
-        RadioLanguage("kannada", "ಕನ್ನಡ — KANNADA", "KAN"),
-        RadioLanguage("english", "ENGLISH"),
-        RadioLanguage("bengali", "বাংলা — BENGALI"),
-        RadioLanguage("marathi", "मराठी — MARATHI"),
-        RadioLanguage("gujarati", "ગુજરાતી — GUJARATI"),
-        RadioLanguage("punjabi", "ਪੰਜਾਬੀ — PUNJABI"),
-        RadioLanguage("urdu", "اردو — URDU"),
-        RadioLanguage("odia", "ଓଡ଼ିଆ — ODIA"),
-        RadioLanguage("assamese", "অসমীয়া — ASSAMESE"),
-        RadioLanguage("sanskrit", "संस्कृतम् — SANSKRIT")
+        RadioLanguage("malayalam", "മലയാളം", "MALAYALAM", "MAL"),
+        RadioLanguage("tamil", "தமிழ்", "TAMIL", "TAM"),
+        RadioLanguage("hindi", "हिन्दी", "HINDI", "HIN"),
+        RadioLanguage("telugu", "తెలుగు", "TELUGU", "TEL"),
+        RadioLanguage("kannada", "ಕನ್ನಡ", "KANNADA", "KAN"),
+        RadioLanguage("english", "English", "ENGLISH"),
+        RadioLanguage("bengali", "বাংলা", "BENGALI"),
+        RadioLanguage("marathi", "मराठी", "MARATHI"),
+        RadioLanguage("gujarati", "ગુજરાતી", "GUJARATI"),
+        RadioLanguage("punjabi", "ਪੰਜਾਬੀ", "PUNJABI"),
+        RadioLanguage("urdu", "اردو", "URDU"),
+        RadioLanguage("odia", "ଓଡ଼ିଆ", "ODIA"),
+        RadioLanguage("assamese", "অসমীয়া", "ASSAMESE"),
+        RadioLanguage("sanskrit", "संस्कृतम्", "SANSKRIT")
     )
 
     val quickBands: List<RadioLanguage> = listOf(
-        RadioLanguage("malayalam", "മലയാളം — MALAYALAM", "MAL"),
-        RadioLanguage("tamil", "தமிழ் — TAMIL", "TAM"),
-        RadioLanguage("hindi", "हिन्दी — HINDI", "HIN"),
-        RadioLanguage("kannada", "ಕನ್ನಡ — KANNADA", "KAN"),
-        RadioLanguage("telugu", "తెలుగు — TELUGU", "TEL")
+        RadioLanguage("malayalam", "മലയാളം", "MALAYALAM", "MAL"),
+        RadioLanguage("tamil", "தமிழ்", "TAMIL", "TAM"),
+        RadioLanguage("hindi", "हिन्दी", "HINDI", "HIN"),
+        RadioLanguage("kannada", "ಕನ್ನಡ", "KANNADA", "KAN"),
+        RadioLanguage("telugu", "తెలుగు", "TELUGU", "TEL")
     )
 
     private val airIds = listOf(
@@ -71,7 +75,7 @@ object RadioCatalog {
             name = "ആകാശവാണി $city",
             urlResolved = "https://radio.wavespb.com/live/$id/$id.m3u8",
             isHls = true,
-            subtitle = "AIR • KERALA • INDIA"
+            subtitle = "KERALA • INDIA"
         )
     }
 }

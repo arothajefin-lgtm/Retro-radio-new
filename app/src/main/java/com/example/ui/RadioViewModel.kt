@@ -1,17 +1,23 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.ComponentName
 import androidx.annotation.StringRes
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
 import com.example.R
 import com.example.audio.PlaybackStatus
 import com.example.audio.RadioAudioEngine
+import com.example.audio.RadioPlaybackService
 import com.example.data.PreferencesRepository
 import com.example.data.RadioRepository
 import com.example.data.StationsFetchResult
 import com.example.model.RadioCatalog
 import com.example.model.RadioStation
+import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -37,12 +43,20 @@ data class RadioUiState(
     val noiseEnabled: Boolean = true,
     val searchQuery: String = "",
     val isFavoritesMode: Boolean = false,
-    val favoritesCount: Int = 0,
+    val favorites: List<RadioStation> = emptyList(),
     val statusText: StatusText = StatusText.Resource(R.string.status_searching),
-    val showPrivacyDialog: Boolean = false
+    val showPrivacyDialog: Boolean = false,
+    val showSearchDialog: Boolean = false,
+    val showFavoritesDialog: Boolean = false
 ) {
     val currentStation: RadioStation?
         get() = stations.getOrNull(currentIndex)
+
+    val isCurrentFavorite: Boolean
+        get() {
+            val url = currentStation?.urlResolved ?: return false
+            return favorites.any { it.urlResolved == url }
+        }
 
     val dialProgress: Float
         get() = if (stations.size > 1) {
@@ -56,17 +70,25 @@ data class RadioUiState(
 }
 
 class RadioViewModel(application: Application) : AndroidViewModel(application) {
+    private val appContext = application.applicationContext
     private val radioRepository = RadioRepository()
-    private val prefsRepository = PreferencesRepository(application)
-    private val audioEngine = RadioAudioEngine(application)
+    private val prefsRepository = PreferencesRepository(appContext)
+    private val audioEngine = RadioAudioEngine.getInstance(appContext)
 
     private val _uiState = MutableStateFlow(RadioUiState())
     val uiState: StateFlow<RadioUiState> = _uiState.asStateFlow()
 
     private var loadJob: Job? = null
-    private var favoritesCache: List<RadioStation> = emptyList()
+    private var controllerFuture: ListenableFuture<MediaController>? = null
 
     init {
+        val activeAtLaunch = audioEngine.playbackStatus.value.let {
+            it == PlaybackStatus.PLAYING || it == PlaybackStatus.CONNECTING || it == PlaybackStatus.BUFFERING
+        }
+        if (activeAtLaunch) {
+            ensureMediaControllerConnected()
+        }
+
         viewModelScope.launch {
             val savedLang = prefsRepository.lastLanguageFlow.first()
             val savedVol = prefsRepository.volumeFlow.first()
@@ -80,13 +102,12 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                     noiseEnabled = savedNoise
                 )
             }
-            loadStations(savedLang)
+            loadStations(savedLang, preserveActivePlayback = activeAtLaunch)
         }
 
         viewModelScope.launch {
             prefsRepository.favoritesFlow.collect { favs ->
-                favoritesCache = favs
-                _uiState.update { it.copy(favoritesCount = favs.size) }
+                _uiState.update { it.copy(favorites = favs) }
             }
         }
 
@@ -102,7 +123,15 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                         PlaybackStatus.PLAYING -> StatusText.Resource(R.string.status_playing)
                         PlaybackStatus.BUFFERING -> StatusText.Resource(R.string.status_buffering)
                         PlaybackStatus.ERROR -> StatusText.Resource(R.string.status_stream_failed)
-                        PlaybackStatus.IDLE -> state.statusText
+                        PlaybackStatus.IDLE -> if (state.statusText is StatusText.Resource &&
+                            (state.statusText.resId == R.string.status_playing ||
+                                state.statusText.resId == R.string.status_connecting ||
+                                state.statusText.resId == R.string.status_buffering)
+                        ) {
+                            StatusText.Resource(R.string.status_standby)
+                        } else {
+                            state.statusText
+                        }
                     }
                     state.copy(
                         isPoweredOn = nextPower,
@@ -120,24 +149,49 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun ensureMediaControllerConnected() {
+        if (controllerFuture != null) return
+        runCatching {
+            val token = SessionToken(appContext, ComponentName(appContext, RadioPlaybackService::class.java))
+            val future = MediaController.Builder(appContext, token).buildAsync()
+            future.addListener(
+                { runCatching { future.get() } },
+                ContextCompat.getMainExecutor(appContext)
+            )
+            controllerFuture = future
+        }
+    }
+
+    fun setUiVisible(visible: Boolean) {
+        audioEngine.setUiVisible(visible)
+    }
+
     fun selectLanguage(languageCode: String) {
         viewModelScope.launch {
             prefsRepository.setLastLanguage(languageCode)
         }
-        loadStations(languageCode)
+        loadStations(languageCode, preserveActivePlayback = false)
     }
 
-    private fun loadStations(languageCode: String) {
+    private fun loadStations(languageCode: String, preserveActivePlayback: Boolean) {
         loadJob?.cancel()
-        audioEngine.stop()
+        if (!preserveActivePlayback) {
+            audioEngine.stop()
+        }
+        val activeStation = if (preserveActivePlayback) audioEngine.getCurrentStation() else null
+        val initialStations = if (languageCode == "malayalam") RadioCatalog.airMalayalamStations else emptyList()
+        val initialMatchIdx = activeStation?.let { active ->
+            initialStations.indexOfFirst { it.urlResolved == active.urlResolved }.takeIf { it >= 0 }
+        } ?: 0
+
         _uiState.update {
             it.copy(
                 selectedLanguage = languageCode,
-                stations = if (languageCode == "malayalam") RadioCatalog.airMalayalamStations else emptyList(),
-                currentIndex = 0,
-                isPoweredOn = false,
+                stations = initialStations,
+                currentIndex = initialMatchIdx,
+                isPoweredOn = preserveActivePlayback,
                 isFavoritesMode = false,
-                statusText = StatusText.Resource(R.string.status_searching)
+                statusText = if (preserveActivePlayback) it.statusText else StatusText.Resource(R.string.status_searching)
             )
         }
 
@@ -145,11 +199,16 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             when (val result = radioRepository.fetchStations(languageCode)) {
                 is StationsFetchResult.Success -> {
                     val list = result.stations
+                    val matchedIdx = activeStation?.let { active ->
+                        list.indexOfFirst { it.urlResolved == active.urlResolved }.takeIf { it >= 0 }
+                    } ?: 0
                     _uiState.update {
                         it.copy(
                             stations = list,
-                            currentIndex = 0,
-                            statusText = if (list.isNotEmpty()) {
+                            currentIndex = matchedIdx,
+                            statusText = if (preserveActivePlayback && it.isPoweredOn) {
+                                it.statusText
+                            } else if (list.isNotEmpty()) {
                                 StatusText.StationCount(list.size)
                             } else {
                                 StatusText.Resource(R.string.status_no_stations)
@@ -161,9 +220,13 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                 StationsFetchResult.NetworkError -> {
                     _uiState.update {
                         it.copy(
-                            stations = emptyList(),
+                            stations = if (preserveActivePlayback && activeStation != null) listOf(activeStation) else emptyList(),
                             currentIndex = 0,
-                            statusText = StatusText.Resource(R.string.status_list_failed)
+                            statusText = if (preserveActivePlayback && it.isPoweredOn) {
+                                it.statusText
+                            } else {
+                                StatusText.Resource(R.string.status_list_failed)
+                            }
                         )
                     }
                 }
@@ -175,9 +238,10 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         val state = _uiState.value
         if (state.isPoweredOn) {
             audioEngine.stop()
-            _uiState.update { it.copy(isPoweredOn = false, statusText = StatusText.Empty) }
+            _uiState.update { it.copy(isPoweredOn = false, statusText = StatusText.Resource(R.string.status_standby)) }
         } else {
             val station = state.currentStation ?: return
+            ensureMediaControllerConnected()
             audioEngine.playStation(station)
         }
     }
@@ -214,13 +278,38 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
     fun commitTuning() {
         val station = _uiState.value.currentStation ?: return
+        ensureMediaControllerConnected()
         audioEngine.playStation(station)
     }
 
     private fun tuneAndPlay(index: Int) {
         val station = _uiState.value.stations.getOrNull(index) ?: return
         _uiState.update { it.copy(currentIndex = index) }
+        ensureMediaControllerConnected()
         audioEngine.playStation(station)
+    }
+
+    fun playFavoriteStation(station: RadioStation) {
+        val list = _uiState.value.stations
+        val existingIndex = list.indexOfFirst { it.urlResolved == station.urlResolved }
+        if (existingIndex >= 0) {
+            _uiState.update { it.copy(showFavoritesDialog = false) }
+            tuneAndPlay(existingIndex)
+        } else {
+            val favs = _uiState.value.favorites
+            val favIdx = favs.indexOfFirst { it.urlResolved == station.urlResolved }.coerceAtLeast(0)
+            _uiState.update {
+                it.copy(
+                    stations = favs,
+                    currentIndex = favIdx,
+                    isFavoritesMode = true,
+                    showFavoritesDialog = false,
+                    statusText = StatusText.Resource(R.string.status_favorites_loaded)
+                )
+            }
+            ensureMediaControllerConnected()
+            audioEngine.playStation(station)
+        }
     }
 
     fun setVolume(volume: Float) {
@@ -232,16 +321,32 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setNoiseEnabled(enabled: Boolean) {
-        audioEngine.setNoiseEnabled(enabled)
-        _uiState.update { it.copy(noiseEnabled = enabled) }
+    fun toggleNoiseEnabled() {
+        val next = !_uiState.value.noiseEnabled
+        audioEngine.setNoiseEnabled(next)
+        _uiState.update {
+            it.copy(
+                noiseEnabled = next,
+                statusText = StatusText.Resource(
+                    if (next) R.string.status_noise_on else R.string.status_noise_off
+                )
+            )
+        }
         viewModelScope.launch {
-            prefsRepository.setNoiseEnabled(enabled)
+            prefsRepository.setNoiseEnabled(next)
         }
     }
 
     fun onSearchQueryChanged(query: String) {
         _uiState.update { it.copy(searchQuery = query) }
+    }
+
+    fun selectSearchedStation(station: RadioStation) {
+        val idx = _uiState.value.stations.indexOfFirst { it.urlResolved == station.urlResolved }
+        _uiState.update { it.copy(showSearchDialog = false) }
+        if (idx >= 0) {
+            tuneAndPlay(idx)
+        }
     }
 
     fun submitSearch() {
@@ -250,6 +355,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         val idx = _uiState.value.stations.indexOfFirst {
             it.name.contains(query, ignoreCase = true)
         }
+        _uiState.update { it.copy(showSearchDialog = false) }
         if (idx >= 0) {
             tuneAndPlay(idx)
         } else {
@@ -257,28 +363,23 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun addCurrentToFavorites() {
+    fun toggleCurrentFavorite() {
         val station = _uiState.value.currentStation ?: return
         viewModelScope.launch {
-            prefsRepository.addFavorite(station)
-            _uiState.update { it.copy(statusText = StatusText.Resource(R.string.status_added_favorite)) }
+            val added = prefsRepository.toggleFavorite(station)
+            _uiState.update {
+                it.copy(
+                    statusText = StatusText.Resource(
+                        if (added) R.string.status_added_favorite else R.string.status_removed_favorite
+                    )
+                )
+            }
         }
     }
 
-    fun showFavorites() {
-        if (favoritesCache.isEmpty()) {
-            _uiState.update { it.copy(statusText = StatusText.Resource(R.string.status_no_favorites)) }
-            return
-        }
-        audioEngine.stop()
-        _uiState.update {
-            it.copy(
-                stations = favoritesCache,
-                currentIndex = 0,
-                isPoweredOn = false,
-                isFavoritesMode = true,
-                statusText = StatusText.Resource(R.string.status_favorites_loaded)
-            )
+    fun removeFavorite(station: RadioStation) {
+        viewModelScope.launch {
+            prefsRepository.toggleFavorite(station)
         }
     }
 
@@ -286,8 +387,18 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(showPrivacyDialog = visible) }
     }
 
+    fun setSearchDialogVisible(visible: Boolean) {
+        _uiState.update { it.copy(showSearchDialog = visible) }
+    }
+
+    fun setFavoritesDialogVisible(visible: Boolean) {
+        _uiState.update { it.copy(showFavoritesDialog = visible) }
+    }
+
     override fun onCleared() {
         super.onCleared()
-        audioEngine.release()
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        controllerFuture = null
+        // Note: Do NOT stop RadioAudioEngine here so background playback continues when activity is closed
     }
 }

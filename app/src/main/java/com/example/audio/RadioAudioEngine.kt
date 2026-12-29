@@ -6,6 +6,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -24,7 +25,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,6 +33,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.sqrt
 import kotlin.random.Random
@@ -46,7 +48,7 @@ enum class PlaybackStatus {
 }
 
 @OptIn(UnstableApi::class)
-class RadioAudioEngine(context: Context) {
+class RadioAudioEngine private constructor(context: Context) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -55,6 +57,8 @@ class RadioAudioEngine(context: Context) {
 
     private val _vuLevel = MutableStateFlow(0f)
     val vuLevel: StateFlow<Float> = _vuLevel.asStateFlow()
+
+    private val isUiVisible = AtomicBoolean(true)
 
     @Volatile
     private var latestPcmLevel: Float = 0f
@@ -74,12 +78,14 @@ class RadioAudioEngine(context: Context) {
     private var tuneStartedAtMs: Long = 0L
     private var tuningBurstUntilMs: Long = 0L
 
+    private var vuJob: Job? = null
     private var stallJob: Job? = null
     private var staticFadeJob: Job? = null
     private var tuneFadeJob: Job? = null
 
     private var staticPlayer: MediaPlayer? = null
     private var tunePlayer: MediaPlayer? = null
+    private var exoPlayer: ExoPlayer? = null
 
     private val audioBufferSink = object : TeeAudioProcessor.AudioBufferSink {
         override fun flush(sampleRateHz: Int, channelCount: Int, encoding: Int) {
@@ -88,6 +94,8 @@ class RadioAudioEngine(context: Context) {
         }
 
         override fun handleBuffer(buffer: ByteBuffer) {
+            // Skip RMS calculations completely when UI is in background or idle to save battery
+            if (!isUiVisible.get() || !isActiveSession) return
             val dup = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
             val remaining = dup.remaining()
             if (remaining < 2) return
@@ -97,7 +105,7 @@ class RadioAudioEngine(context: Context) {
 
             if (currentEncoding == C.ENCODING_PCM_FLOAT && remaining >= 4) {
                 val floatCount = remaining / 4
-                val step = maxOf(1, floatCount / 128)
+                val step = maxOf(1, floatCount / 64)
                 var idx = 0
                 while (idx < floatCount) {
                     val sample = dup.getFloat(idx * 4).toDouble().coerceIn(-1.0, 1.0)
@@ -107,7 +115,7 @@ class RadioAudioEngine(context: Context) {
                 }
             } else {
                 val shortCount = remaining / 2
-                val step = maxOf(1, shortCount / 128)
+                val step = maxOf(1, shortCount / 64)
                 var idx = 0
                 while (idx < shortCount) {
                     val sample = dup.getShort(idx * 2).toDouble() / 32768.0
@@ -125,9 +133,69 @@ class RadioAudioEngine(context: Context) {
         }
     }
 
-    private val player: ExoPlayer
+    private val playerListener = object : Player.Listener {
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (!isActiveSession) return
+            when (playbackState) {
+                Player.STATE_BUFFERING -> {
+                    _playbackStatus.value = if (_playbackStatus.value == PlaybackStatus.PLAYING) {
+                        PlaybackStatus.BUFFERING
+                    } else {
+                        PlaybackStatus.CONNECTING
+                    }
+                    stopVuPolling()
+                    scheduleStallRetry()
+                }
 
-    init {
+                Player.STATE_READY -> {
+                    if (exoPlayer?.playWhenReady == true) {
+                        onStreamPlaying()
+                    }
+                }
+
+                Player.STATE_ENDED -> {
+                    if (stallRetryCount < 2) {
+                        stallRetryCount++
+                        currentStation?.let { startStream(it, forceProgressive = triedProgressiveFallback) }
+                    } else {
+                        handleFailure()
+                    }
+                }
+
+                Player.STATE_IDLE -> Unit
+            }
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (isPlaying && isActiveSession) {
+                onStreamPlaying()
+            } else if (!isPlaying && !isActiveSession) {
+                stopVuPolling()
+            } else if (!isPlaying && isActiveSession && exoPlayer?.playWhenReady == false) {
+                // Paused from notification / media controls
+                isActiveSession = false
+                stopStaticNoise()
+                stopTuneNoiseImmediate()
+                stopVuPolling()
+                _playbackStatus.value = PlaybackStatus.IDLE
+            }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            if (!isActiveSession) return
+            val station = currentStation
+            if (station != null && station.isHls && !triedProgressiveFallback) {
+                triedProgressiveFallback = true
+                startStream(station, forceProgressive = true)
+            } else {
+                handleFailure()
+            }
+        }
+    }
+
+    fun getOrCreatePlayer(): ExoPlayer {
+        exoPlayer?.let { return it }
+
         val teeProcessor = TeeAudioProcessor(audioBufferSink)
         val renderersFactory = object : DefaultRenderersFactory(appContext) {
             override fun buildAudioSink(
@@ -148,6 +216,7 @@ class RadioAudioEngine(context: Context) {
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(12_000)
             .setReadTimeoutMs(15_000)
+
         val mediaSourceFactory = DefaultMediaSourceFactory(
             DefaultDataSource.Factory(appContext, httpFactory)
         )
@@ -157,120 +226,74 @@ class RadioAudioEngine(context: Context) {
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
-        player = ExoPlayer.Builder(appContext, renderersFactory)
+        return ExoPlayer.Builder(appContext, renderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .build()
-            .apply {
-                volume = masterVolume
-                addListener(object : Player.Listener {
-                    override fun onPlaybackStateChanged(playbackState: Int) {
-                        if (!isActiveSession) return
-                        when (playbackState) {
-                            Player.STATE_BUFFERING -> {
-                                if (_playbackStatus.value == PlaybackStatus.PLAYING) {
-                                    _playbackStatus.value = PlaybackStatus.BUFFERING
-                                } else {
-                                    _playbackStatus.value = PlaybackStatus.CONNECTING
-                                }
-                                scheduleStallRetry()
-                            }
-
-                            Player.STATE_READY -> {
-                                if (playWhenReady) {
-                                    stallRetryCount = 0
-                                    stallJob?.cancel()
-                                    _playbackStatus.value = PlaybackStatus.PLAYING
-                                    fadeOutTuneNoise()
-                                    updateStaticNoise(active = true)
-                                }
-                            }
-
-                            Player.STATE_ENDED -> {
-                                // Live streams shouldn't end; attempt gentle restart once if active
-                                if (stallRetryCount < 2) {
-                                    stallRetryCount++
-                                    currentStation?.let { startStream(it, forceProgressive = triedProgressiveFallback) }
-                                } else {
-                                    handleFailure()
-                                }
-                            }
-
-                            Player.STATE_IDLE -> Unit
-                        }
-                    }
-
-                    override fun onIsPlayingChanged(isPlaying: Boolean) {
-                        if (!isActiveSession) return
-                        if (isPlaying) {
-                            stallRetryCount = 0
-                            stallJob?.cancel()
-                            _playbackStatus.value = PlaybackStatus.PLAYING
-                            fadeOutTuneNoise()
-                            updateStaticNoise(active = true)
-                        }
-                    }
-
-                    override fun onPlayerError(error: PlaybackException) {
-                        if (!isActiveSession) return
-                        val station = currentStation
-                        if (station != null && station.isHls && !triedProgressiveFallback) {
-                            triedProgressiveFallback = true
-                            startStream(station, forceProgressive = true)
-                        } else {
-                            handleFailure()
-                        }
-                    }
-                })
+            .also {
+                it.volume = masterVolume
+                it.addListener(playerListener)
+                exoPlayer = it
             }
-
-        initEffectPlayers()
-        startVuMeterLoop()
     }
 
-    private fun initEffectPlayers() {
-        runCatching {
-            staticPlayer = MediaPlayer.create(appContext, R.raw.snd_static)?.apply {
-                isLooping = true
-                setVolume(0f, 0f)
-            }
-        }
-        runCatching {
-            tunePlayer = MediaPlayer.create(appContext, R.raw.snd_tune)?.apply {
-                isLooping = false
-                setVolume(0f, 0f)
-            }
+    fun getCurrentStation(): RadioStation? = currentStation
+
+    fun setUiVisible(visible: Boolean) {
+        isUiVisible.set(visible)
+        if (visible && isActiveSession && _playbackStatus.value == PlaybackStatus.PLAYING) {
+            startVuPolling()
+        } else if (!visible) {
+            stopVuPolling()
         }
     }
 
-    private fun startVuMeterLoop() {
-        scope.launch {
-            var smoothed = 0f
-            while (isActive) {
-                val status = _playbackStatus.value
-                val playing = isActiveSession && status == PlaybackStatus.PLAYING
+    private fun onStreamPlaying() {
+        stallRetryCount = 0
+        stallJob?.cancel()
+        _playbackStatus.value = PlaybackStatus.PLAYING
+        fadeOutTuneNoise()
+        if (noiseEnabled) {
+            startStaticNoise()
+        }
+        if (isUiVisible.get()) {
+            startVuPolling()
+        }
+    }
+
+    private fun startVuPolling() {
+        if (vuJob?.isActive == true) return
+        vuJob = scope.launch {
+            var smoothed = _vuLevel.value
+            var lastEmitted = smoothed
+            while (isActive && isUiVisible.get() && isActiveSession && _playbackStatus.value == PlaybackStatus.PLAYING) {
                 val now = System.currentTimeMillis()
-                var target = 0f
-
-                if (playing) {
-                    val freshPcm = (now - latestPcmTimestamp) < 400L
-                    target = if (freshPcm) {
-                        latestPcmLevel * masterVolume
-                    } else {
-                        (0.22f + Random.nextFloat() * 0.48f) * masterVolume
-                    }
+                val freshPcm = (now - latestPcmTimestamp) < 400L
+                var target = if (freshPcm) {
+                    latestPcmLevel * masterVolume
+                } else {
+                    (0.22f + Random.nextFloat() * 0.45f) * masterVolume
                 }
                 if (now < tuningBurstUntilMs && noiseEnabled) {
                     target = maxOf(target, (0.45f + Random.nextFloat() * 0.40f) * masterVolume)
                 }
-
-                val factor = if (target > smoothed) 0.58f else 0.20f
-                smoothed += (target - smoothed) * factor
-                if (smoothed < 0.005f && target == 0f) smoothed = 0f
-                _vuLevel.value = smoothed.coerceIn(0f, 1f)
-                delay(60L)
+                val factor = if (target > smoothed) 0.58f else 0.25f
+                smoothed = (smoothed + (target - smoothed) * factor).coerceIn(0f, 1f)
+                if (abs(smoothed - lastEmitted) >= 0.015f) {
+                    _vuLevel.value = smoothed
+                    lastEmitted = smoothed
+                }
+                delay(100L)
             }
+        }
+    }
+
+    private fun stopVuPolling() {
+        vuJob?.cancel()
+        vuJob = null
+        if (_vuLevel.value != 0f) {
+            _vuLevel.value = 0f
         }
     }
 
@@ -281,12 +304,19 @@ class RadioAudioEngine(context: Context) {
         triedProgressiveFallback = false
         _playbackStatus.value = PlaybackStatus.CONNECTING
         playTuneNoise()
-        updateStaticNoise(active = false)
+        stopStaticNoise()
         startStream(station, forceProgressive = false)
     }
 
     private fun startStream(station: RadioStation, forceProgressive: Boolean) {
-        val builder = MediaItem.Builder().setUri(station.urlResolved)
+        val player = getOrCreatePlayer()
+        val metadata = MediaMetadata.Builder()
+            .setTitle(station.name)
+            .setArtist("Retro Radio • ${station.subtitle}")
+            .build()
+        val builder = MediaItem.Builder()
+            .setUri(station.urlResolved)
+            .setMediaMetadata(metadata)
         if (station.isHls && !forceProgressive) {
             builder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
@@ -301,32 +331,39 @@ class RadioAudioEngine(context: Context) {
         stallJob?.cancel()
         stallRetryCount = 0
         latestPcmLevel = 0f
-        player.stop()
-        player.clearMediaItems()
-        updateStaticNoise(active = false)
+        exoPlayer?.let {
+            it.stop()
+            it.clearMediaItems()
+        }
+        stopStaticNoise()
         stopTuneNoiseImmediate()
+        stopVuPolling()
         _playbackStatus.value = PlaybackStatus.IDLE
     }
 
     fun setVolume(volume: Float) {
         masterVolume = volume.coerceIn(0f, 1f)
-        player.volume = masterVolume
+        exoPlayer?.volume = masterVolume
         if (isActiveSession && _playbackStatus.value == PlaybackStatus.PLAYING && noiseEnabled) {
             val staticVol = (masterVolume * 0.7f * 0.4f).coerceIn(0f, 1f)
-            staticPlayer?.setVolume(staticVol, staticVol)
+            runCatching { staticPlayer?.setVolume(staticVol, staticVol) }
         }
-        if (tuneFadeJob?.isActive != true && tunePlayer?.isPlaying == true) {
-            tunePlayer?.setVolume(masterVolume, masterVolume)
+        if (tuneFadeJob?.isActive != true) {
+            runCatching {
+                if (tunePlayer?.isPlaying == true) {
+                    tunePlayer?.setVolume(masterVolume, masterVolume)
+                }
+            }
         }
     }
 
     fun setNoiseEnabled(enabled: Boolean) {
         noiseEnabled = enabled
         if (!enabled) {
-            updateStaticNoise(active = false)
+            stopStaticNoise()
             stopTuneNoiseImmediate()
         } else if (isActiveSession && _playbackStatus.value == PlaybackStatus.PLAYING) {
-            updateStaticNoise(active = true)
+            startStaticNoise()
         }
     }
 
@@ -334,6 +371,7 @@ class RadioAudioEngine(context: Context) {
         stallJob?.cancel()
         stallJob = scope.launch {
             delay(12_000L)
+            val player = exoPlayer ?: return@launch
             if (isActiveSession && player.playbackState == Player.STATE_BUFFERING && stallRetryCount < 2) {
                 stallRetryCount++
                 currentStation?.let { startStream(it, forceProgressive = triedProgressiveFallback) }
@@ -344,49 +382,61 @@ class RadioAudioEngine(context: Context) {
     private fun handleFailure() {
         isActiveSession = false
         stallJob?.cancel()
-        player.stop()
-        updateStaticNoise(active = false)
+        exoPlayer?.stop()
+        stopStaticNoise()
         fadeOutTuneNoise()
+        stopVuPolling()
         _playbackStatus.value = PlaybackStatus.ERROR
     }
 
-    private fun updateStaticNoise(active: Boolean) {
-        val sp = staticPlayer ?: return
+    private fun startStaticNoise() {
+        if (!noiseEnabled || !isActiveSession) return
         staticFadeJob?.cancel()
         staticFadeJob = scope.launch {
-            if (active && noiseEnabled) {
-                val targetVol = (masterVolume * 0.7f * 0.4f).coerceIn(0f, 1f)
+            val sp = staticPlayer ?: runCatching {
+                MediaPlayer.create(appContext, R.raw.snd_static)?.apply {
+                    isLooping = true
+                    setVolume(0f, 0f)
+                }
+            }.getOrNull()?.also { staticPlayer = it } ?: return@launch
+
+            val targetVol = (masterVolume * 0.7f * 0.4f).coerceIn(0f, 1f)
+            runCatching {
                 if (!sp.isPlaying) {
-                    runCatching {
-                        sp.setVolume(0f, 0f)
-                        sp.start()
-                    }
+                    sp.setVolume(0f, 0f)
+                    sp.start()
                 }
-                val steps = 10
-                for (s in 1..steps) {
-                    val v = targetVol * (s / steps.toFloat())
-                    runCatching { sp.setVolume(v, v) }
-                    delay(80L)
-                }
-            } else {
-                if (sp.isPlaying) {
-                    val startVol = (masterVolume * 0.7f * 0.4f).coerceIn(0f, 1f)
-                    val steps = 6
-                    for (s in steps downTo 0) {
-                        val v = startVol * (s / steps.toFloat())
-                        runCatching { sp.setVolume(v, v) }
-                        delay(50L)
-                    }
-                    runCatching { sp.pause() }
-                }
+            }
+            val steps = 8
+            for (s in 1..steps) {
+                val v = targetVol * (s / steps.toFloat())
+                runCatching { sp.setVolume(v, v) }
+                delay(70L)
             }
         }
     }
 
+    private fun stopStaticNoise() {
+        staticFadeJob?.cancel()
+        staticPlayer?.let { sp ->
+            runCatching {
+                if (sp.isPlaying) sp.stop()
+                sp.release()
+            }
+        }
+        staticPlayer = null
+    }
+
     private fun playTuneNoise() {
         if (!noiseEnabled) return
-        val tp = tunePlayer ?: return
         tuneFadeJob?.cancel()
+        stopTuneNoiseImmediate()
+        val tp = runCatching {
+            MediaPlayer.create(appContext, R.raw.snd_tune)?.apply {
+                isLooping = false
+            }
+        }.getOrNull()?.also { tunePlayer = it } ?: return
+
         tuneStartedAtMs = System.currentTimeMillis()
         tuningBurstUntilMs = tuneStartedAtMs + 1_600L
 
@@ -396,7 +446,7 @@ class RadioAudioEngine(context: Context) {
             val offset = if (maxStart > 0) Random.nextInt(maxStart) else 0
             tp.seekTo(offset)
             tp.setVolume(masterVolume, masterVolume)
-            if (!tp.isPlaying) tp.start()
+            tp.start()
         }
 
         tuneFadeJob = scope.launch {
@@ -407,7 +457,6 @@ class RadioAudioEngine(context: Context) {
 
     private fun fadeOutTuneNoise() {
         val tp = tunePlayer ?: return
-        if (!tp.isPlaying) return
         tuneFadeJob?.cancel()
         tuneFadeJob = scope.launch {
             val elapsed = System.currentTimeMillis() - tuneStartedAtMs
@@ -419,34 +468,44 @@ class RadioAudioEngine(context: Context) {
 
     private suspend fun fadeOutTuneNoiseNow() {
         val tp = tunePlayer ?: return
-        if (!tp.isPlaying) return
-        val steps = 8
+        val steps = 6
         for (s in steps downTo 0) {
             val v = masterVolume * (s / steps.toFloat())
-            runCatching { tp.setVolume(v, v) }
-            delay(70L)
+            runCatching { if (tp.isPlaying) tp.setVolume(v, v) }
+            delay(65L)
         }
-        runCatching { if (tp.isPlaying) tp.pause() }
+        stopTuneNoiseImmediate()
     }
 
     private fun stopTuneNoiseImmediate() {
         tuneFadeJob?.cancel()
         tuningBurstUntilMs = 0L
-        runCatching {
-            tunePlayer?.let { tp ->
-                tp.setVolume(0f, 0f)
-                if (tp.isPlaying) tp.pause()
+        tunePlayer?.let { tp ->
+            runCatching {
+                if (tp.isPlaying) tp.stop()
+                tp.release()
             }
         }
+        tunePlayer = null
     }
 
-    fun release() {
+    fun releasePlayers() {
         stop()
-        scope.cancel()
-        runCatching { player.release() }
-        runCatching { staticPlayer?.release() }
-        runCatching { tunePlayer?.release() }
-        staticPlayer = null
-        tunePlayer = null
+        exoPlayer?.let {
+            it.removeListener(playerListener)
+            it.release()
+        }
+        exoPlayer = null
+    }
+
+    companion object {
+        @Volatile
+        private var INSTANCE: RadioAudioEngine? = null
+
+        fun getInstance(context: Context): RadioAudioEngine {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: RadioAudioEngine(context).also { INSTANCE = it }
+            }
+        }
     }
 }
