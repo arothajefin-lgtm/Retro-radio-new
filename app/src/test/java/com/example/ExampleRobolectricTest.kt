@@ -34,7 +34,15 @@ class ExampleRobolectricTest {
     composeTestRule.onNodeWithTag("tuning_slider").assertIsDisplayed()
     composeTestRule.onNodeWithTag("volume_slider").assertIsDisplayed()
     composeTestRule.onNodeWithTag("search_open_button").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("sleep_timer_button").assertIsDisplayed()
     composeTestRule.onNodeWithTag("noise_toggle_button").assertIsDisplayed()
     composeTestRule.onNodeWithTag("privacy_button").assertIsDisplayed()
+  }
+
+  @Test
+  fun `formatSleepTimer formats minutes and hours properly`() {
+    org.junit.Assert.assertEquals("15:00", com.example.ui.formatSleepTimer(15 * 60_000L))
+    org.junit.Assert.assertEquals("00:45", com.example.ui.formatSleepTimer(45_000L))
+    org.junit.Assert.assertEquals("1:05:10", com.example.ui.formatSleepTimer((3600 + 5 * 60 + 10) * 1000L))
   }
 }

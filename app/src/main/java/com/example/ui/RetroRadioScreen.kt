@@ -36,13 +36,16 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -78,6 +81,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -149,6 +153,10 @@ fun RetroRadioScreen(
         onVolumeChange = viewModel::setVolume,
         onOpenSearch = { viewModel.setSearchDialogVisible(true) },
         onToggleNoise = viewModel::toggleNoiseEnabled,
+        onOpenSleepTimer = { viewModel.setSleepTimerDialogVisible(true) },
+        onStartSleepTimer = viewModel::startSleepTimer,
+        onCancelSleepTimer = viewModel::cancelSleepTimer,
+        onDismissSleepTimer = { viewModel.setSleepTimerDialogVisible(false) },
         onOpenPrivacy = { viewModel.setPrivacyDialogVisible(true) },
         onSearchQueryChange = viewModel::onSearchQueryChanged,
         onSelectSearchedStation = viewModel::selectSearchedStation,
@@ -175,6 +183,10 @@ fun RetroRadioContent(
     onVolumeChange: (Float) -> Unit = {},
     onOpenSearch: () -> Unit = {},
     onToggleNoise: () -> Unit = {},
+    onOpenSleepTimer: () -> Unit = {},
+    onStartSleepTimer: (Int) -> Unit = {},
+    onCancelSleepTimer: () -> Unit = {},
+    onDismissSleepTimer: () -> Unit = {},
     onOpenPrivacy: () -> Unit = {},
     onSearchQueryChange: (String) -> Unit = {},
     onSelectSearchedStation: (RadioStation) -> Unit = {},
@@ -324,20 +336,22 @@ fun RetroRadioContent(
                         onToggleFavorite = onToggleCurrentFavorite
                     )
 
-                    // Volume slider
+                    // Volume slider (synced 1:1 with system STREAM_MUSIC volume)
                     Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        val volumePct = (state.volume * 100f).roundToInt().coerceIn(0, 100)
                         RangeHeaderRow(
                             left = stringResource(R.string.label_vol_min),
-                            center = stringResource(R.string.label_volume),
+                            center = "${stringResource(R.string.label_volume)} • ${stringResource(R.string.sleep_timer_volume_pct, volumePct)}",
                             right = stringResource(R.string.label_vol_max)
                         )
                         VolumeSlider(
                             volume = state.volume,
+                            maxSteps = state.maxVolumeSteps,
                             onVolumeChange = onVolumeChange
                         )
                     }
 
-                    // Bottom two circular brass action buttons (Search + Tuning Noise toggle)
+                    // Bottom circular brass action buttons (Search + Sleep Timer + Tuning Noise toggle)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.Center,
@@ -350,7 +364,36 @@ fun RetroRadioContent(
                             onClick = onOpenSearch,
                             modifier = Modifier.testTag("search_open_button")
                         )
-                        Spacer(modifier = Modifier.width(24.dp))
+                        Spacer(modifier = Modifier.width(18.dp))
+                        CircularBrassButton(
+                            icon = Icons.Filled.Bedtime,
+                            contentDesc = stringResource(R.string.cd_sleep_timer),
+                            isHighlighted = state.isSleepTimerActive,
+                            onClick = onOpenSleepTimer,
+                            modifier = Modifier.testTag("sleep_timer_button")
+                        )
+                        if (state.isSleepTimerActive) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .border(1.5.dp, LampOn, RoundedCornerShape(8.dp))
+                                    .background(WalnutDark)
+                                    .clickable(role = Role.Button, onClick = onOpenSleepTimer)
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .testTag("sleep_timer_badge")
+                            ) {
+                                Text(
+                                    text = formatSleepTimer(state.sleepTimerRemainingMs),
+                                    fontFamily = RetroSerifFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.5.sp,
+                                    color = BrassHighlight,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(18.dp))
                         CircularBrassButton(
                             icon = Icons.Filled.GraphicEq,
                             contentDesc = stringResource(R.string.cd_toggle_noise),
@@ -388,6 +431,16 @@ fun RetroRadioContent(
             onPlayStation = onPlayFavoriteStation,
             onRemoveFavorite = onRemoveFavorite,
             onDismiss = onDismissFavorites
+        )
+    }
+
+    // Sleep timer dialog
+    if (state.showSleepTimerDialog) {
+        SleepTimerDialog(
+            remainingMs = state.sleepTimerRemainingMs,
+            onStartTimer = onStartSleepTimer,
+            onCancelTimer = onCancelSleepTimer,
+            onDismiss = onDismissSleepTimer
         )
     }
 
@@ -951,13 +1004,14 @@ private fun TuningSlider(
 @Composable
 private fun VolumeSlider(
     volume: Float,
+    maxSteps: Int,
     onVolumeChange: (Float) -> Unit
 ) {
     val sliderDesc = stringResource(R.string.cd_volume_slider)
     VintageBrassSlider(
         value = volume.coerceIn(0f, 1f),
         valueRange = 0f..1f,
-        steps = 19,
+        steps = (maxSteps - 1).coerceAtLeast(0),
         onValueChange = onVolumeChange,
         contentDescriptionText = sliderDesc,
         testTagName = "volume_slider"
@@ -1430,4 +1484,267 @@ private fun FavoritesListDialog(
             }
         }
     )
+}
+
+@Composable
+private fun SleepTimerDialog(
+    remainingMs: Long,
+    onStartTimer: (Int) -> Unit,
+    onCancelTimer: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var hoursText by remember { mutableStateOf("0") }
+    var minutesText by remember { mutableStateOf("30") }
+
+    val parsedHours = (hoursText.toIntOrNull() ?: 0).coerceIn(0, 23)
+    val parsedMinutes = (minutesText.toIntOrNull() ?: 0).coerceIn(0, 59)
+    val totalMinutes = parsedHours * 60 + parsedMinutes
+    val presets = remember { listOf(15, 30, 45, 60, 90) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CreamLight,
+        titleContentColor = InkDark,
+        title = {
+            Text(
+                text = stringResource(R.string.sleep_timer_title),
+                fontFamily = MalayalamSerifFontFamily,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (remainingMs > 0L) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(1.5.dp, LampOn, RoundedCornerShape(10.dp))
+                            .background(WalnutDark)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = stringResource(R.string.sleep_timer_active_label),
+                            fontFamily = MalayalamSerifFontFamily,
+                            fontSize = 13.sp,
+                            color = CreamLight
+                        )
+                        Text(
+                            text = formatSleepTimer(remainingMs),
+                            fontFamily = RetroSerifFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp,
+                            color = BrassHighlight
+                        )
+                    }
+                }
+
+                // Quick preset buttons
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = stringResource(R.string.sleep_timer_presets),
+                        fontFamily = MalayalamSerifFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp,
+                        color = InkSection
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        presets.forEach { mins ->
+                            val isSelected = totalMinutes == mins
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .border(
+                                        width = if (isSelected) 2.dp else 1.dp,
+                                        color = if (isSelected) LampOn else BrassBorder,
+                                        shape = RoundedCornerShape(8.dp)
+                                    )
+                                    .background(
+                                        if (isSelected) ActiveBandTop else CreamMid
+                                    )
+                                    .clickable(role = Role.Button) {
+                                        hoursText = (mins / 60).toString()
+                                        minutesText = (mins % 60).toString()
+                                    }
+                                    .testTag("sleep_preset_${mins}m"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.sleep_timer_preset_format, mins),
+                                    fontFamily = RetroSerifFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    color = InkDark
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Custom hours & minutes selector
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = stringResource(R.string.sleep_timer_custom),
+                        fontFamily = MalayalamSerifFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp,
+                        color = InkSection
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        TimerNumberStepperField(
+                            label = stringResource(R.string.sleep_timer_hours),
+                            valueText = hoursText,
+                            onValueTextChange = { raw ->
+                                val digits = raw.filter { it.isDigit() }.take(2)
+                                hoursText = digits
+                            },
+                            onStep = { delta ->
+                                val next = (parsedHours + delta).coerceIn(0, 23)
+                                hoursText = next.toString()
+                            },
+                            testTagPrefix = "sleep_hours",
+                            modifier = Modifier.weight(1f)
+                        )
+                        TimerNumberStepperField(
+                            label = stringResource(R.string.sleep_timer_minutes),
+                            valueText = minutesText,
+                            onValueTextChange = { raw ->
+                                val digits = raw.filter { it.isDigit() }.take(2)
+                                minutesText = digits
+                            },
+                            onStep = { delta ->
+                                val next = (parsedMinutes + delta).coerceIn(0, 59)
+                                minutesText = next.toString()
+                            },
+                            testTagPrefix = "sleep_minutes",
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (remainingMs > 0L) {
+                    TextButton(
+                        onClick = onCancelTimer,
+                        modifier = Modifier.testTag("sleep_timer_cancel_button")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.sleep_timer_cancel),
+                            fontFamily = MalayalamSerifFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            color = HeartRed
+                        )
+                    }
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("sleep_timer_close_button")
+                ) {
+                    Text(
+                        text = stringResource(R.string.dialog_close),
+                        fontFamily = MalayalamSerifFontFamily,
+                        color = InkSection
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { if (totalMinutes > 0) onStartTimer(totalMinutes) },
+                enabled = totalMinutes > 0,
+                modifier = Modifier.testTag("sleep_timer_start_button")
+            ) {
+                Text(
+                    text = stringResource(R.string.sleep_timer_start),
+                    fontFamily = MalayalamSerifFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    color = if (totalMinutes > 0) WalnutDark else InkMuted
+                )
+            }
+        }
+    )
+}
+
+@Composable
+private fun TimerNumberStepperField(
+    label: String,
+    valueText: String,
+    onValueTextChange: (String) -> Unit,
+    onStep: (Int) -> Unit,
+    testTagPrefix: String,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text(
+            text = label,
+            fontFamily = MalayalamSerifFontFamily,
+            fontSize = 11.sp,
+            color = InkMuted
+        )
+        OutlinedTextField(
+            value = valueText,
+            onValueChange = onValueTextChange,
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            textStyle = androidx.compose.ui.text.TextStyle(
+                fontFamily = RetroSerifFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp,
+                color = InkDark,
+                textAlign = TextAlign.Center
+            ),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = SearchFieldBg,
+                unfocusedContainerColor = SearchFieldBg,
+                focusedBorderColor = BrassBorder,
+                unfocusedBorderColor = BrassBorder,
+                focusedTextColor = InkDark,
+                unfocusedTextColor = InkDark
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("${testTagPrefix}_input")
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly
+        ) {
+            IconButton(
+                onClick = { onStep(-1) },
+                modifier = Modifier.testTag("${testTagPrefix}_minus")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Remove,
+                    contentDescription = "$label -",
+                    tint = WalnutDark
+                )
+            }
+            IconButton(
+                onClick = { onStep(1) },
+                modifier = Modifier.testTag("${testTagPrefix}_plus")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Add,
+                    contentDescription = "$label +",
+                    tint = WalnutDark
+                )
+            }
+        }
+    }
 }

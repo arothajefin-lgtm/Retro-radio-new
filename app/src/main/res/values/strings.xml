@@ -66,4 +66,15 @@
     <string name="update_toast_downloading">Downloading update…</string>
     <string name="update_toast_permission_needed">Please allow Retro Radio to install unknown apps, then tap Update again.</string>
     <string name="update_toast_failed">Could not start update download.</string>
+    <string name="cd_sleep_timer">സ്ലീപ് ടൈമർ</string>
+    <string name="sleep_timer_title">സ്ലീപ് ടൈമർ</string>
+    <string name="sleep_timer_presets">വേഗത്തിലുള്ള സമയം</string>
+    <string name="sleep_timer_custom">ഇഷ്ടമുള്ള സമയം</string>
+    <string name="sleep_timer_hours">മണിക്കൂർ</string>
+    <string name="sleep_timer_minutes">മിനിറ്റ്</string>
+    <string name="sleep_timer_active_label">ശേഷിക്കുന്നത്</string>
+    <string name="sleep_timer_start">സെറ്റ് ചെയ്യുക</string>
+    <string name="sleep_timer_cancel">നിർത്തുക</string>
+    <string name="sleep_timer_preset_format">%dm</string>
+    <string name="sleep_timer_volume_pct">%d%%</string>
 </resources>

@@ -39,15 +39,18 @@ data class RadioUiState(
     val isPoweredOn: Boolean = false,
     val playbackStatus: PlaybackStatus = PlaybackStatus.IDLE,
     val vuLevel: Float = 0f,
-    val volume: Float = 0.8f,
+    val volume: Float = 1f,
+    val maxVolumeSteps: Int = 15,
     val noiseEnabled: Boolean = true,
     val searchQuery: String = "",
     val isFavoritesMode: Boolean = false,
     val favorites: List<RadioStation> = emptyList(),
     val statusText: StatusText = StatusText.Resource(R.string.status_searching),
+    val sleepTimerRemainingMs: Long = 0L,
     val showPrivacyDialog: Boolean = false,
     val showSearchDialog: Boolean = false,
-    val showFavoritesDialog: Boolean = false
+    val showFavoritesDialog: Boolean = false,
+    val showSleepTimerDialog: Boolean = false
 ) {
     val currentStation: RadioStation?
         get() = stations.getOrNull(currentIndex)
@@ -67,6 +70,21 @@ data class RadioUiState(
 
     val isOnAirLampLit: Boolean
         get() = isPoweredOn && playbackStatus == PlaybackStatus.PLAYING
+
+    val isSleepTimerActive: Boolean
+        get() = sleepTimerRemainingMs > 0L
+}
+
+fun formatSleepTimer(remainingMs: Long): String {
+    val totalSeconds = ((remainingMs + 999L) / 1_000L).coerceAtLeast(0L)
+    val hours = totalSeconds / 3_600L
+    val minutes = (totalSeconds % 3_600L) / 60L
+    val seconds = totalSeconds % 60L
+    return if (hours > 0L) {
+        "%d:%02d:%02d".format(hours, minutes, seconds)
+    } else {
+        "%02d:%02d".format(minutes, seconds)
+    }
 }
 
 class RadioViewModel(application: Application) : AndroidViewModel(application) {
@@ -89,20 +107,43 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             ensureMediaControllerConnected()
         }
 
+        audioEngine.syncVolumeFromSystem()
+        _uiState.update {
+            it.copy(
+                volume = audioEngine.systemVolume.value,
+                maxVolumeSteps = audioEngine.maxSystemVolume,
+                sleepTimerRemainingMs = audioEngine.sleepTimerRemainingMs.value
+            )
+        }
+
         viewModelScope.launch {
             val savedLang = prefsRepository.lastLanguageFlow.first()
-            val savedVol = prefsRepository.volumeFlow.first()
             val savedNoise = prefsRepository.noiseEnabledFlow.first()
-            audioEngine.setVolume(savedVol)
             audioEngine.setNoiseEnabled(savedNoise)
             _uiState.update {
                 it.copy(
                     selectedLanguage = savedLang,
-                    volume = savedVol,
                     noiseEnabled = savedNoise
                 )
             }
             loadStations(savedLang, preserveActivePlayback = activeAtLaunch)
+        }
+
+        viewModelScope.launch {
+            audioEngine.systemVolume.collect { sysVol ->
+                _uiState.update {
+                    it.copy(
+                        volume = sysVol,
+                        maxVolumeSteps = audioEngine.maxSystemVolume
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            audioEngine.sleepTimerRemainingMs.collect { remaining ->
+                _uiState.update { it.copy(sleepTimerRemainingMs = remaining) }
+            }
         }
 
         viewModelScope.launch {
@@ -313,12 +354,23 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setVolume(volume: Float) {
-        val clamped = volume.coerceIn(0f, 1f)
-        audioEngine.setVolume(clamped)
-        _uiState.update { it.copy(volume = clamped) }
-        viewModelScope.launch {
-            prefsRepository.setVolume(clamped)
-        }
+        audioEngine.setVolume(volume)
+    }
+
+    fun startSleepTimer(totalMinutes: Int) {
+        if (totalMinutes <= 0) return
+        val durationMs = totalMinutes.toLong() * 60_000L
+        audioEngine.startSleepTimer(durationMs)
+        _uiState.update { it.copy(showSleepTimerDialog = false) }
+    }
+
+    fun cancelSleepTimer() {
+        audioEngine.cancelSleepTimer()
+        _uiState.update { it.copy(showSleepTimerDialog = false) }
+    }
+
+    fun setSleepTimerDialogVisible(visible: Boolean) {
+        _uiState.update { it.copy(showSleepTimerDialog = visible) }
     }
 
     fun toggleNoiseEnabled() {

@@ -1,8 +1,15 @@
 package com.example.audio
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.media.AudioManager
 import android.media.MediaPlayer
+import android.media.audiofx.LoudnessEnhancer
+import android.os.SystemClock
 import androidx.annotation.OptIn
+import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -36,6 +43,7 @@ import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import kotlin.random.Random
 
@@ -50,7 +58,17 @@ enum class PlaybackStatus {
 @OptIn(UnstableApi::class)
 class RadioAudioEngine private constructor(context: Context) {
     private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    val maxSystemVolume: Int
+        get() = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+
+    private val _systemVolume = MutableStateFlow(readSystemVolumeFraction())
+    val systemVolume: StateFlow<Float> = _systemVolume.asStateFlow()
+
+    private val _sleepTimerRemainingMs = MutableStateFlow(0L)
+    val sleepTimerRemainingMs: StateFlow<Long> = _sleepTimerRemainingMs.asStateFlow()
 
     private val _playbackStatus = MutableStateFlow(PlaybackStatus.IDLE)
     val playbackStatus: StateFlow<PlaybackStatus> = _playbackStatus.asStateFlow()
@@ -69,7 +87,7 @@ class RadioAudioEngine private constructor(context: Context) {
     @Volatile
     private var currentEncoding: Int = C.ENCODING_PCM_16BIT
 
-    private var masterVolume: Float = 0.8f
+    private var masterVolume: Float = readSystemVolumeFraction()
     private var noiseEnabled: Boolean = true
     private var currentStation: RadioStation? = null
     private var isActiveSession: Boolean = false
@@ -77,15 +95,33 @@ class RadioAudioEngine private constructor(context: Context) {
     private var triedProgressiveFallback: Boolean = false
     private var tuneStartedAtMs: Long = 0L
     private var tuningBurstUntilMs: Long = 0L
+    private var sleepTimerEndsAtMs: Long = 0L
+    private var isVolumeReceiverRegistered: Boolean = false
 
     private var vuJob: Job? = null
     private var stallJob: Job? = null
     private var staticFadeJob: Job? = null
     private var tuneFadeJob: Job? = null
+    private var sleepTimerJob: Job? = null
 
     private var staticPlayer: MediaPlayer? = null
     private var tunePlayer: MediaPlayer? = null
     private var exoPlayer: ExoPlayer? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
+
+    private val volumeChangeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != ACTION_VOLUME_CHANGED) return
+            val streamType = intent.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1)
+            if (streamType == AudioManager.STREAM_MUSIC || streamType == -1) {
+                syncVolumeFromSystem()
+            }
+        }
+    }
+
+    init {
+        registerVolumeReceiver()
+    }
 
     private val audioBufferSink = object : TeeAudioProcessor.AudioBufferSink {
         override fun flush(sampleRateHz: Int, channelCount: Int, encoding: Int) {
@@ -191,6 +227,10 @@ class RadioAudioEngine private constructor(context: Context) {
                 handleFailure()
             }
         }
+
+        override fun onAudioSessionIdChanged(audioSessionId: Int) {
+            attachLoudnessEnhancer(audioSessionId)
+        }
     }
 
     fun getOrCreatePlayer(): ExoPlayer {
@@ -232,9 +272,13 @@ class RadioAudioEngine private constructor(context: Context) {
             .setHandleAudioBecomingNoisy(true)
             .build()
             .also {
-                it.volume = masterVolume
+                // Keep ExoPlayer at full gain so system STREAM_MUSIC controls master volume cleanly
+                it.volume = 1f
                 it.addListener(playerListener)
                 exoPlayer = it
+                if (it.audioSessionId != C.AUDIO_SESSION_ID_UNSET && it.audioSessionId > 0) {
+                    attachLoudnessEnhancer(it.audioSessionId)
+                }
             }
     }
 
@@ -242,10 +286,16 @@ class RadioAudioEngine private constructor(context: Context) {
 
     fun setUiVisible(visible: Boolean) {
         isUiVisible.set(visible)
-        if (visible && isActiveSession && _playbackStatus.value == PlaybackStatus.PLAYING) {
-            startVuPolling()
-        } else if (!visible) {
+        if (visible) {
+            syncVolumeFromSystem()
+            if (isActiveSession && _playbackStatus.value == PlaybackStatus.PLAYING) {
+                startVuPolling()
+            }
+        } else {
             stopVuPolling()
+        }
+        if (sleepTimerEndsAtMs > 0L) {
+            scheduleSleepTimerJob()
         }
     }
 
@@ -321,7 +371,8 @@ class RadioAudioEngine private constructor(context: Context) {
             builder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
         player.setMediaItem(builder.build())
-        player.volume = masterVolume
+        // Full ExoPlayer gain; overall loudness is controlled by system STREAM_MUSIC
+        player.volume = 1f
         player.prepare()
         player.play()
     }
@@ -342,19 +393,114 @@ class RadioAudioEngine private constructor(context: Context) {
     }
 
     fun setVolume(volume: Float) {
-        masterVolume = volume.coerceIn(0f, 1f)
-        exoPlayer?.volume = masterVolume
-        if (isActiveSession && _playbackStatus.value == PlaybackStatus.PLAYING && noiseEnabled) {
-            val staticVol = (masterVolume * 0.7f * 0.4f).coerceIn(0f, 1f)
-            runCatching { staticPlayer?.setVolume(staticVol, staticVol) }
-        }
-        if (tuneFadeJob?.isActive != true) {
-            runCatching {
-                if (tunePlayer?.isPlaying == true) {
-                    tunePlayer?.setVolume(masterVolume, masterVolume)
-                }
+        val clamped = volume.coerceIn(0f, 1f)
+        val maxVol = maxSystemVolume
+        val targetStep = (clamped * maxVol).roundToInt().coerceIn(0, maxVol)
+        setSystemVolumeStep(targetStep)
+    }
+
+    fun setSystemVolumeStep(step: Int) {
+        val maxVol = maxSystemVolume
+        val clampedStep = step.coerceIn(0, maxVol)
+        runCatching {
+            val currentStep = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (currentStep != clampedStep) {
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, clampedStep, 0)
             }
         }
+        val fraction = clampedStep.toFloat() / maxVol.toFloat()
+        masterVolume = fraction
+        _systemVolume.value = fraction
+        exoPlayer?.volume = 1f
+    }
+
+    fun syncVolumeFromSystem() {
+        val fraction = readSystemVolumeFraction()
+        masterVolume = fraction
+        _systemVolume.value = fraction
+    }
+
+    private fun readSystemVolumeFraction(): Float {
+        val maxVol = maxSystemVolume
+        val curVol = runCatching {
+            audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        }.getOrDefault(maxVol)
+        return (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
+    }
+
+    fun startSleepTimer(durationMs: Long) {
+        if (durationMs <= 0L) {
+            cancelSleepTimer()
+            return
+        }
+        sleepTimerEndsAtMs = SystemClock.elapsedRealtime() + durationMs
+        _sleepTimerRemainingMs.value = durationMs
+        scheduleSleepTimerJob()
+    }
+
+    fun cancelSleepTimer() {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        sleepTimerEndsAtMs = 0L
+        _sleepTimerRemainingMs.value = 0L
+    }
+
+    private fun scheduleSleepTimerJob() {
+        sleepTimerJob?.cancel()
+        if (sleepTimerEndsAtMs <= 0L) return
+        sleepTimerJob = scope.launch {
+            while (isActive && sleepTimerEndsAtMs > 0L) {
+                val remaining = sleepTimerEndsAtMs - SystemClock.elapsedRealtime()
+                if (remaining <= 0L) {
+                    cancelSleepTimer()
+                    stop()
+                    break
+                }
+                _sleepTimerRemainingMs.value = remaining
+                // While UI is visible tick every second; when backgrounded wait in one shot to save battery
+                val waitMs = if (isUiVisible.get()) minOf(remaining, 1_000L) else remaining
+                delay(waitMs)
+            }
+        }
+    }
+
+    private fun attachLoudnessEnhancer(audioSessionId: Int) {
+        releaseLoudnessEnhancer()
+        if (audioSessionId == C.AUDIO_SESSION_ID_UNSET || audioSessionId <= 0) return
+        runCatching {
+            loudnessEnhancer = LoudnessEnhancer(audioSessionId).apply {
+                setTargetGain(LOUDNESS_BOOST_MB)
+                enabled = true
+            }
+        }
+    }
+
+    private fun releaseLoudnessEnhancer() {
+        runCatching {
+            loudnessEnhancer?.enabled = false
+            loudnessEnhancer?.release()
+        }
+        loudnessEnhancer = null
+    }
+
+    private fun registerVolumeReceiver() {
+        if (isVolumeReceiverRegistered) return
+        runCatching {
+            val filter = IntentFilter(ACTION_VOLUME_CHANGED)
+            ContextCompat.registerReceiver(
+                appContext,
+                volumeChangeReceiver,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED
+            )
+            isVolumeReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterVolumeReceiver() {
+        if (!isVolumeReceiverRegistered) return
+        runCatching { appContext.unregisterReceiver(volumeChangeReceiver) }
+        isVolumeReceiverRegistered = false
     }
 
     fun setNoiseEnabled(enabled: Boolean) {
@@ -400,7 +546,7 @@ class RadioAudioEngine private constructor(context: Context) {
                 }
             }.getOrNull()?.also { staticPlayer = it } ?: return@launch
 
-            val targetVol = (masterVolume * 0.7f * 0.4f).coerceIn(0f, 1f)
+            val targetVol = STATIC_BG_VOLUME
             runCatching {
                 if (!sp.isPlaying) {
                     sp.setVolume(0f, 0f)
@@ -445,7 +591,7 @@ class RadioAudioEngine private constructor(context: Context) {
             val maxStart = (dur - 7_000).coerceAtLeast(0)
             val offset = if (maxStart > 0) Random.nextInt(maxStart) else 0
             tp.seekTo(offset)
-            tp.setVolume(masterVolume, masterVolume)
+            tp.setVolume(TUNE_SFX_VOLUME, TUNE_SFX_VOLUME)
             tp.start()
         }
 
@@ -470,7 +616,7 @@ class RadioAudioEngine private constructor(context: Context) {
         val tp = tunePlayer ?: return
         val steps = 6
         for (s in steps downTo 0) {
-            val v = masterVolume * (s / steps.toFloat())
+            val v = TUNE_SFX_VOLUME * (s / steps.toFloat())
             runCatching { if (tp.isPlaying) tp.setVolume(v, v) }
             delay(65L)
         }
@@ -490,7 +636,9 @@ class RadioAudioEngine private constructor(context: Context) {
     }
 
     fun releasePlayers() {
+        cancelSleepTimer()
         stop()
+        releaseLoudnessEnhancer()
         exoPlayer?.let {
             it.removeListener(playerListener)
             it.release()
@@ -499,6 +647,12 @@ class RadioAudioEngine private constructor(context: Context) {
     }
 
     companion object {
+        private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
+        private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
+        private const val LOUDNESS_BOOST_MB = 400
+        private const val STATIC_BG_VOLUME = 0.14f
+        private const val TUNE_SFX_VOLUME = 0.65f
+
         @Volatile
         private var INSTANCE: RadioAudioEngine? = null
 
